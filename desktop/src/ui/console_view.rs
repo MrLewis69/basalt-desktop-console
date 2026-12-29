@@ -1,10 +1,11 @@
 // The embedded web console pane. Mirrors ui/preview.rs: a canvas reserves the
 // region, the webview is built as a child of the window, and its bounds follow
 // the pane on every draw. Available wherever wry is (macOS WKWebView, Windows
-// WebView2); on Linux the pane stays a placeholder.
+// WebView2); on Linux (X11) the pane embeds WebKitGTK via wry; under Wayland
+// it falls back to the browser pane.
 use super::*;
 use std::{cell::RefCell, rc::Rc};
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 use wry::{
     Rect, WebView,
     dpi::{LogicalPosition, LogicalSize},
@@ -12,18 +13,18 @@ use wry::{
 
 #[derive(Default)]
 pub struct Console {
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     view: Option<WebView>,
     /// The URL the current view was loaded with; a change reloads it.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     key: Option<String>,
     /// A build is in progress: a re-entrant paint must not build a second
     /// view, and the caller must not hold a borrow across the build.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     building: bool,
     /// The webview is hidden because a menu popover sits over it: a GPUI-drawn
     /// menu would otherwise be covered by the native child window.
-    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     hidden: bool,
 }
 pub type Slot = Rc<RefCell<Console>>;
@@ -66,7 +67,7 @@ fn browser_pane(message: &str, url: String) -> Div {
     )
 }
 
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 fn rect(bounds: Bounds<Pixels>) -> Rect {
     Rect {
         position: LogicalPosition::new(f64::from(bounds.origin.x), f64::from(bounds.origin.y)).into(),
@@ -110,15 +111,17 @@ impl Desktop {
                 .justify_center()
                 .child(label(message, 14., shell::SOFT).text_center().px(px(20.)));
         };
-        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
         {
-            // Linux carries no embedded webview (wry's Wayland embedding is not
-            // available yet); offer the console in the default browser instead.
-            let _ = (slot, weak);
-            browser_pane("The embedded console needs a webview, which this build does not carry.", url)
-        }
-        #[cfg(any(target_os = "macos", target_os = "windows"))]
-        {
+            // wry child webviews on Linux are X11 only; under Wayland there is
+            // no embedding yet, so offer the console in the default browser.
+            #[cfg(target_os = "linux")]
+            if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+                return browser_pane(
+                    "The embedded console needs an X11 session on Linux; use the browser instead.",
+                    url,
+                );
+            }
             // The embedded webview is local-only; a remote machine's console
             // opens in a browser.
             if s.machine["kind"] != "local" {
@@ -151,6 +154,47 @@ impl Desktop {
                             }
                             #[cfg(target_os = "macos")]
                             {
+                                let origin = basalt_desktop::console::engine_origin(&key).unwrap_or_default();
+                                match basalt_desktop::console::builder(&origin, &key)
+                                    .with_bounds(rect(bounds))
+                                    .build_as_child(window)
+                                {
+                                    Ok(view) => {
+                                        if let Ok(mut state) = slot.try_borrow_mut() {
+                                            state.key = Some(key);
+                                            state.view = Some(view);
+                                            state.building = false;
+                                        }
+                                    }
+                                    Err(e) => {
+                                        if let Ok(mut state) = slot.try_borrow_mut() {
+                                            state.building = false;
+                                        }
+                                        window.defer(app, move |w, app| {
+                                            let _ = weak.update(app, |ui, cx| {
+                                                ui.s.error = format!("Unable to open the engine console. {e}");
+                                                ui.sync(w, cx);
+                                            });
+                                        });
+                                    }
+                                }
+                            }
+                            #[cfg(target_os = "linux")]
+                            {
+                                // wry child webviews are X11 only: skip the build
+                                // under a Wayland window handle (the area-level
+                                // WAYLAND_DISPLAY check catches most cases).
+                                use wry::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                                let is_x11 = match HasWindowHandle::window_handle(window).ok() {
+                                    Some(h) => matches!(h.as_raw(), RawWindowHandle::Xcb(_) | RawWindowHandle::Xlib(_)),
+                                    None => false,
+                                };
+                                if !is_x11 {
+                                    if let Ok(mut state) = slot.try_borrow_mut() {
+                                        state.building = false;
+                                    }
+                                    return;
+                                }
                                 let origin = basalt_desktop::console::engine_origin(&key).unwrap_or_default();
                                 match basalt_desktop::console::builder(&origin, &key)
                                     .with_bounds(rect(bounds))

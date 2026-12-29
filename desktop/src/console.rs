@@ -104,8 +104,8 @@ pub fn allowed(url: &str, origin: &str) -> bool {
 }
 
 /// The webview that hosts the console. Available wherever wry is: macOS
-/// (WKWebView) and Windows (WebView2). On Linux the pane stays a placeholder.
-#[cfg(any(target_os = "macos", target_os = "windows"))]
+/// (WKWebView), Windows (WebView2) and Linux (WebKitGTK, X11 child windows).
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 pub fn builder(origin: &str, url: &str) -> wry::WebViewBuilder<'static> {
     let origin = origin.to_owned();
     let url = url.to_owned();
