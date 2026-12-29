@@ -6,13 +6,21 @@ fn main() {
     unsafe {
         std::env::set_var("RUST_BACKTRACE", "1");
     }
-    std::panic::set_hook(Box::new(|info| {
+    // Log panics instead of losing them: append to panic.log on Windows and
+    // always chain the previous hook so the panic still reaches stderr.
+    let previous = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
         let location = info.location().map(|l| format!("{}:{}:{}", l.file(), l.line(), l.column())).unwrap_or_default();
         let message = format!("{info}\nlocation: {location}\nbacktrace:\n{:?}", std::backtrace::Backtrace::capture());
+        #[cfg(windows)]
         if let Some(dir) = std::env::var_os("LOCALAPPDATA") {
             let path = std::path::Path::new(&dir).join("BasaltDesktop").join("panic.log");
-            let _ = std::fs::write(path, message);
+            if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                use std::io::Write;
+                let _ = writeln!(file, "{message}\n");
+            }
         }
+        previous(info);
     }));
     basalt_desktop::host::Updates::startup();
     // One Basalt per data folder: a second start brings the open window forward and ends.

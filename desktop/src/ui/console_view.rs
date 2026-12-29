@@ -36,15 +36,34 @@ pub(super) fn active(s: &State) -> bool {
     s.page == Page::Engine && s.tab() == ServerTab::Console && s.modal.as_deref().is_none_or(super::shell::is_menu)
 }
 
-/// The engine's console URL for the state, when the engine is running on the
-/// local machine. The URL is built on 127.0.0.1, which is only correct for the
-/// local machine; a remote Manager's engine runs elsewhere, so the URL is
-/// gated to local until remote access can go through the Manager.
+/// The engine's console URL for the state, when the engine is running. The
+/// local machine uses 127.0.0.1; a remote LAN machine uses its host, so the
+/// console can be reached over the network. An SSH machine has no directly
+/// reachable address, so the console stays unavailable for it.
 pub fn url(s: &State) -> Option<String> {
-    if s.machine["kind"] != "local" {
+    let host = match s.machine["kind"].as_str() {
+        Some("local") => "127.0.0.1",
+        Some("lan") => s.machine["host"].as_str()?,
+        _ => return None,
+    };
+    if host.is_empty() {
         return None;
     }
-    basalt_desktop::console::console_url(&s.server)
+    basalt_desktop::console::console_url(&s.server, host)
+}
+
+/// A centered pane offering to open the console URL in the default browser.
+/// Used where no embedded webview exists (Linux) or the machine is remote.
+fn browser_pane(message: &str, url: String) -> Div {
+    div().flex_1().min_h_0().items_center().justify_center().child(
+        col().gap(px(14.)).child(label(message, 14., shell::SOFT).text_center().px(px(20.))).child(
+            label("Open console in browser", 14., ACCENT)
+                .underline()
+                .id("open-console")
+                .cursor_pointer()
+                .on_click(move |_, _, cx| cx.open_url(url.as_str())),
+        ),
+    )
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
@@ -72,11 +91,11 @@ impl Desktop {
             return label("Preparing console…", 14., shell::SOFT).flex_1();
         }
         let Some(url) = url(s) else {
-            // No console URL. Either a remote machine — the console is gated to
-            // local until remote access can go through the Manager — or the
-            // engine is not running.
-            let message = if s.machine["kind"] != "local" {
-                "The embedded console is only available on the local machine."
+            // No console URL: either the engine is not running, or the machine
+            // has no directly reachable address (SSH, or a LAN machine without
+            // a host).
+            let message = if s.server["state"] == "running" {
+                "The console is not available for this machine."
             } else {
                 match s.server["state"].as_str() {
                     Some("starting") => "Starting the engine…",
@@ -93,15 +112,18 @@ impl Desktop {
         };
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
-            let _ = (slot, weak, url);
-            return div().flex_1().min_h_0().items_center().justify_center().child(
-                label("The embedded console needs a webview, which this build does not carry.", 14., shell::SOFT)
-                    .text_center()
-                    .px(px(20.)),
-            );
+            // Linux carries no embedded webview (wry's Wayland embedding is not
+            // available yet); offer the console in the default browser instead.
+            let _ = (slot, weak);
+            browser_pane("The embedded console needs a webview, which this build does not carry.", url)
         }
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         {
+            // The embedded webview is local-only; a remote machine's console
+            // opens in a browser.
+            if s.machine["kind"] != "local" {
+                return browser_pane("The embedded console is only available on the local machine.", url);
+            }
             let key = url.clone();
             // A menu popover (e.g. the 2 MODELS dropdown) is GPUI-drawn and would
             // sit behind the native webview child window; hide the webview while
@@ -201,10 +223,15 @@ impl Desktop {
                                                         active(&ui.s) && ui.s.machine["kind"] == "local"
                                                     })
                                                     .unwrap_or(false);
-                                                if keep && let Ok(mut state) = slot_task.try_borrow_mut() {
-                                                    state.key = Some(url);
-                                                    state.view = Some(view);
+                                                if let Ok(mut state) = slot_task.try_borrow_mut() {
+                                                    // Always clear `building`, even when the pane went
+                                                    // inactive mid-build: leaving it set would block
+                                                    // every later build for this pane.
                                                     state.building = false;
+                                                    if keep {
+                                                        state.key = Some(url);
+                                                        state.view = Some(view);
+                                                    }
                                                 }
                                                 // Otherwise the pane went inactive mid-build; drop the view.
                                             }
@@ -259,15 +286,20 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn the_console_url_is_gated_to_the_local_machine() {
+    fn the_console_url_follows_the_machine() {
         let mut s = State::default();
         s.server = json!({"state": "running", "port": 8080});
+        // The local machine's console is on 127.0.0.1.
         s.machine = json!({"id": "here", "kind": "local"});
         assert_eq!(url(&s).as_deref(), Some("http://127.0.0.1:8080/"));
-        // The same port on a remote machine: the 127.0.0.1 URL would point at
-        // this machine, not the remote engine, so the pane must gate.
+        // A remote LAN machine's console is on the machine's host, reachable
+        // over the network.
+        s.machine = json!({"id": "spark", "kind": "lan", "host": "10.0.0.2"});
+        assert_eq!(url(&s).as_deref(), Some("http://10.0.0.2:8080/"));
+        // An SSH machine has no directly reachable address.
         s.machine = json!({"id": "spark", "kind": "ssh"});
         assert_eq!(url(&s), None);
+        // A LAN machine without a host cannot be addressed.
         s.machine = json!({"id": "spark", "kind": "lan"});
         assert_eq!(url(&s), None);
     }

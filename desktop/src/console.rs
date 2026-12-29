@@ -9,21 +9,31 @@
 // `port` is the API port, and the console is served on the same port unless the
 // engine was started with `--web-port`, which the Manager reports on `command`.
 
-/// The engine's console URL, or None while the engine is not running.
-pub fn console_url(server: &serde_json::Value) -> Option<String> {
+/// The engine's console URL on `host`, or None while the engine is not running.
+/// `host` is where the engine runs: `127.0.0.1` for the local machine, the
+/// machine's address for one reached over the network.
+pub fn console_url(server: &serde_json::Value, host: &str) -> Option<String> {
     if server["state"] != "running" {
         return None;
     }
-    let port = server["port"].as_u64()?;
+    // Host comes from machine state (discovery/pairing), so reject anything
+    // that could smuggle a path, scheme, or whitespace into the URL.
+    if host.is_empty()
+        || host.starts_with('[')
+        || host.contains(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '@'))
+    {
+        return None;
+    }
+    let port = u16::try_from(server["port"].as_u64()?).ok()?;
     let web_port = web_port_from_command(&server["command"]);
-    let host = "127.0.0.1";
+    let host = if host.contains(':') { format!("[{host}]") } else { host.to_owned() };
     Some(format!("http://{host}:{}/", web_port.unwrap_or(port)))
 }
 
 /// The port from a `--web-port N` argument, when present. The Manager reports
 /// `command` as an argv array (`Vec<String>`), not a string, so both forms
 /// are accepted.
-fn web_port_from_command(command: &serde_json::Value) -> Option<u64> {
+fn web_port_from_command(command: &serde_json::Value) -> Option<u16> {
     let args: Vec<&str> = match command {
         serde_json::Value::Array(items) => items.iter().filter_map(|v| v.as_str()).collect(),
         serde_json::Value::String(s) => s.split_whitespace().collect(),
@@ -54,14 +64,26 @@ pub fn engine_origin(url: &str) -> Option<String> {
     if host_port.is_empty() {
         return None;
     }
-    let (host, port) = match host_port.rsplit_once(':') {
-        Some((host, port)) => {
-            let port = port.parse::<u16>().ok()?;
-            (host, Some(port))
+    let (host, port) = if let Some(rest) = host_port.strip_prefix('[') {
+        let (host, rest) = rest.split_once(']')?;
+        let port = rest.strip_prefix(':').and_then(|p| p.parse::<u16>().ok());
+        if !rest.is_empty() && port.is_none() {
+            return None;
         }
-        None => (host_port, None),
+        (format!("[{host}]"), port)
+    } else {
+        match host_port.rsplit_once(':') {
+            Some((host, port)) => {
+                // A bare IPv6 literal with a port is ambiguous; only accept it
+                // when the trailing segment parses as a port.
+                let port = port.parse::<u16>().ok()?;
+                (host.to_owned(), Some(port))
+            }
+            None => (host_port.to_owned(), None),
+        }
     };
     let host = host.trim_end_matches('.').to_ascii_lowercase();
+    let host = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host };
     if host.is_empty() {
         return None;
     }
@@ -105,25 +127,46 @@ mod tests {
     #[test]
     fn the_console_url_follows_the_manager_server_state() {
         let server = json!({"state": "running", "port": 8080});
-        assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:8080/"));
+        assert_eq!(console_url(&server, "127.0.0.1").as_deref(), Some("http://127.0.0.1:8080/"));
         let stopped = json!({"state": "stopped", "port": 8080});
-        assert_eq!(console_url(&stopped), None);
+        assert_eq!(console_url(&stopped, "127.0.0.1"), None);
         let starting = json!({"state": "starting", "port": 8080});
-        assert_eq!(console_url(&starting), None);
+        assert_eq!(console_url(&starting, "127.0.0.1"), None);
         let no_port = json!({"state": "running"});
-        assert_eq!(console_url(&no_port), None);
+        assert_eq!(console_url(&no_port, "127.0.0.1"), None);
+    }
+
+    #[test]
+    fn the_console_url_uses_the_machine_host() {
+        let server = json!({"state": "running", "port": 8080});
+        assert_eq!(console_url(&server, "100.90.24.61").as_deref(), Some("http://100.90.24.61:8080/"));
+        let split = json!({"state": "running", "port": 8080, "command": ["serve", "--web-port", "9090"]});
+        assert_eq!(console_url(&split, "10.0.0.2").as_deref(), Some("http://10.0.0.2:9090/"));
     }
 
     #[test]
     fn web_port_splits_the_console_from_the_api() {
         let server = json!({"state": "running", "port": 8080, "command": ["serve", "--web-port", "9090"]});
-        assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:9090/"));
+        assert_eq!(console_url(&server, "127.0.0.1").as_deref(), Some("http://127.0.0.1:9090/"));
         let server = json!({"state": "running", "port": 8080, "command": ["serve", "--web-port=9091", "--gpu", "0"]});
-        assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:9091/"));
+        assert_eq!(console_url(&server, "127.0.0.1").as_deref(), Some("http://127.0.0.1:9091/"));
         let server = json!({"state": "running", "port": 8080, "command": ["serve", "--gpu", "0"]});
-        assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:8080/"));
+        assert_eq!(console_url(&server, "127.0.0.1").as_deref(), Some("http://127.0.0.1:8080/"));
         let server = json!({"state": "running", "port": 8080, "command": ["serve"]});
-        assert_eq!(console_url(&server).as_deref(), Some("http://127.0.0.1:8080/"));
+        assert_eq!(console_url(&server, "127.0.0.1").as_deref(), Some("http://127.0.0.1:8080/"));
+    }
+
+    #[test]
+    fn ipv6_hosts_are_bracketed_and_bad_hosts_rejected() {
+        let server = json!({"state": "running", "port": 8080});
+        assert_eq!(
+            console_url(&server, "fd7a:115c:a1e0::6b3a:183e").as_deref(),
+            Some("http://[fd7a:115c:a1e0::6b3a:183e]:8080/")
+        );
+        assert_eq!(console_url(&server, "evil.com/path"), None);
+        assert_eq!(console_url(&server, ""), None);
+        assert_eq!(engine_origin("http://[::1]:8080/").as_deref(), Some("http://[::1]:8080"));
+        assert_eq!(engine_origin("http://::1:8080").as_deref(), Some("http://[::1]:8080"));
     }
 
     #[test]

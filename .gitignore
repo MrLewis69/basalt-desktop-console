@@ -1,5 +1,6 @@
 /target
 /desktop/bundle/
+desktop/app.aps
 *.key
 *.minisign.key
 .env
